@@ -5,7 +5,7 @@
 
 ## Context
 
-Other apps need Kith's people (Frequencies links artists from a Kith book to its nights,
+Other apps need Kith's people (Freequencies links artists from a Kith book to its nights,
 [0007](0007-app-integration-and-add-author.md)). On desktop they call the `kith` core module. On a
 phone there is no core module to call: each app runs the engine itself, so it needs the code, and a copy
 would drift from the C++ fold.
