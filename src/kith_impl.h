@@ -53,6 +53,9 @@ class ContactSync;
  *   - Avatars (kith ADR 0002/0006) - the Contact shape allows an "avatar" field but
  *     nothing here bounds/downscales/stores one; treat it as an opaque string for now.
  */
+#include "logos_sync/pace.hpp"
+#include <map>
+class QTimer;
 class KithImpl : public LogosModuleContext {
 public:
     KithImpl();
@@ -159,6 +162,13 @@ logos_events:
     void syncStatusChanged(const std::string& bookId, const std::string& status);
 
 private:
+    // When each book opens a catch-up round, and events asked for / served a moment ago
+    // (loam-sync ADR 0021). Ticked by m_paceTimer every 5 s.
+    struct Pace { logos_sync::catchup::Pacer pacer; logos_sync::catchup::Recent asked, served; };
+    std::map<std::string, Pace> m_pace;
+    QTimer* m_paceTimer = nullptr;
+    void paceReset(const std::string& bookId);
+
     ContactStore* m_store = nullptr;
     ContactSync* m_sync = nullptr;
     std::string m_identity;      // == m_signId.address - device fallback author id

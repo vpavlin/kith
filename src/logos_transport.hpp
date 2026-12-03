@@ -154,7 +154,8 @@ public:
         if (m_setStatus) m_setStatus("Connecting...");
         LogosMap cfg = LogosMap::object();
         cfg["logLevel"] = m_cfg.logLevel; cfg["mode"] = "Core"; cfg["preset"] = m_cfg.preset;
-        if (!m_cfg.entryNodes.empty()) { cfg["relay"] = true;
+        cfg["relay"] = true;
+        if (!m_cfg.entryNodes.empty()) {
             LogosMap arr = LogosMap::array(); for (auto &e : m_cfg.entryNodes) arr.push_back(e); cfg["entryNodes"] = arr; }
         const std::string cfgStr = cfg.dump();
         fprintf(stderr, "logos_transport bootstrap cfg=%s\n", cfgStr.c_str());

@@ -123,7 +123,10 @@ KithImpl::KithImpl() {
         syncStatusChanged(bookId, status);
     });
 }
-KithImpl::~KithImpl() { delete m_sync; delete m_store; }
+KithImpl::~KithImpl() {
+    if (m_paceTimer) { m_paceTimer->stop(); m_paceTimer->deleteLater(); m_paceTimer = nullptr; }
+    delete m_sync; delete m_store;
+}
 
 // -- HLC + event helpers ------------------------------------------------------------
 kith::HLC KithImpl::nextHlc() {
@@ -258,7 +261,7 @@ kith::Event KithImpl::mkEvent(const std::string& type, const json& payload, cons
 // of our own write a no-op; a disk write that never reaches the network is still
 // durable). Mirrors scala_impl.cpp's publishAndApply -> CalendarSync::sendEvent.
 void KithImpl::publishAndApply(const std::string& bookId, const kith::Event& e) {
-    m_store->appendEvent(bookId, e);
+    if (m_store->appendEvent(bookId, e)) m_pace[bookId].pacer.changed(nowMs());
     m_sync->sendEvent(bookId, kith::eventToJson(e).dump());
 }
 
@@ -271,7 +274,7 @@ void KithImpl::applyIncoming(const std::string& bookId, const std::string& event
     kith::Event e = kith::eventFromJson(j);
     if (e.id.empty()) return;
     if (e.type == kith::ET::SYNC_REQ) { onSyncReq(bookId, e.payload); return; }
-    m_store->appendEvent(bookId, e);   // idempotent (dedup by id)
+    if (m_store->appendEvent(bookId, e)) m_pace[bookId].pacer.changed(nowMs());   // idempotent (dedup by id)
     bookChanged(bookId);               // best-effort nudge (kith_impl.h note on delivery)
 }
 
@@ -280,13 +283,28 @@ void KithImpl::applyIncoming(const std::string& bookId, const std::string& event
 // the exact events to serve plus the reply messages to publish. Recursive
 // Range-Based Set Reconciliation: only the id-exact delta is transferred and every
 // message is single-segment. 1:1 with scala_impl.cpp's onSyncReq.
+// Replies are addressed to the asker (loam-sync ADR 0021); a peer's matching round counts as ours,
+// and when several holders answer one round each event is asked for and served once.
 void KithImpl::onSyncReq(const std::string& bookId, const json& msg) {
     auto step = logos_sync::catchup::respond(m_store->log(bookId), msg, m_identity);
+    const long long now = nowMs();
+    Pace& p = m_pace[bookId];
+    if (logos_sync::catchup::isRoot(msg) && msg.value("from", std::string()) != m_identity) {
+        if (step.replies.empty() && step.serve.empty()) p.pacer.heardSame(); else p.pacer.heardDifferent(msg, now);
+    }
     for (const auto& ev : step.serve)                              // the missing events, exactly
-        m_sync->sendEvent(bookId, kith::eventToJson(ev).dump());
-    for (const auto& r : step.replies)                            // fp/ids/need range replies
+        if (p.served.fresh(ev.id, now)) m_sync->sendEvent(bookId, kith::eventToJson(ev).dump());
+    for (auto r : step.replies) {                                  // fp/ids/need range replies
+        if (r.value("t", std::string()) == "need") {
+            json ids = json::array();
+            for (const auto& x : r["ids"]) if (p.asked.fresh(x.get<std::string>(), now)) ids.push_back(x);
+            if (ids.empty()) continue;
+            r["ids"] = ids;
+        }
         m_sync->sendEvent(bookId, kith::eventToJson(mkEvent(kith::ET::SYNC_REQ, r)).dump());
+    }
 }
+void KithImpl::paceReset(const std::string& bookId) { m_pace[bookId].pacer.reset(nowMs()); }
 
 // Kick off catch-up: publish the initial reconciliation message (a bounded set of
 // range fingerprints over what we hold). Never touches the store - SYNC_REQ events
@@ -357,14 +375,8 @@ void KithImpl::onContextReady() {
           Tx::Config{
               .logLevel = "INFO",
               .preset = "logos.test",   // logos.dev migrated to cluster 3; logos.test = cluster 2
-              .entryNodes = {
-                  "/dns4/node-01.do-ams3.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmQ9X2xDfPG3uL77V9piYDhjq14JhKCtcmNYsTMKNqrKCj",
-                  "/dns4/node-02.do-ams3.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmB8NYprrfQrgWVzsJtYWkfjsXbmJEGNMG6othXsQ53BwG",
-                  "/dns4/node-01.gc-us-central1-a.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmF8WtwGPmeGHgYAX2277jHgy5cW9F7zsB8EqUjBZQAZQ3",
-                  "/dns4/node-02.gc-us-central1-a.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmUuXhUW9bdJpzN1kfDziFiUZo4bszTk66cvr7uuyCHXR7",
-                  "/dns4/node-01.ac-cn-hongkong-c.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmL3oU95jh1BZHozn3uNhx8HEneirgr8M1jEAapzXGDqRF",
-                  "/dns4/node-02.ac-cn-hongkong-c.logos.test.status.im/tcp/30303/p2p/16Uiu2HAm28CoBZjpyxsanC8tQpbvZ7bZJnVYuB1EgFzb571qpWsV",
-              },
+              // No pinned entry nodes: loam_core (>= 0.8.1) knows the fleet's current ones. The
+              // logos.test node keys were rotated on 2026-11-27 and every pinned copy went stale.
               .useChannels = true,
               .hubMode = false,
               .deviceId = m_identity.empty() ? std::string("kith-default") : m_identity,
@@ -379,7 +391,7 @@ void KithImpl::onContextReady() {
           },
           /*onReady*/ [this]{
               // Node connected: ask peers what we're missing (no blind whole-log seed).
-              for (const auto& b : m_store->books()) sendSyncReq(b.id);
+              for (const auto& b : m_store->books()) { sendSyncReq(b.id); paceReset(b.id); }
           },
           /*setStatus*/ [this](const std::string& s) { m_deliveryStatus = s; });
 
@@ -394,14 +406,20 @@ void KithImpl::onContextReady() {
     // recognized"), so module calls start once loading has finished (cf. scala startModules()).
     QTimer::singleShot(1000, [this] { m_sync->bootstrap(); });
 
-    // Catch-up retry: start() finishes BEFORE the gossip mesh has peers (~10s to
-    // form) and before the async subscribe/channel-join land, so a single SYNC_REQ
-    // at onReady races into the void. Re-request at 3/10/25s, same as scala_impl.cpp.
-    for (int ms : {3000, 10000, 25000})
-        QTimer::singleShot(ms, [this]{
-            if (m_sync && m_sync->ready())
-                for (const auto& b : m_store->books()) sendSyncReq(b.id);
+    // PACED catch-up (loam-sync ADR 0021), same as scala_impl.cpp: each book decides when it needs a
+    // round — 7-15 s after connecting or joining (covers the mesh still forming), then doubling up to
+    // 10 min while nothing happens, shorter again when an event arrives or a peer disagrees. Before
+    // this, kith had only a 3/10/25 s ladder: a message dropped later was never repaired.
+    if (!m_paceTimer) {
+        m_paceTimer = new QTimer();
+        QObject::connect(m_paceTimer, &QTimer::timeout, m_paceTimer, [this]{
+            if (!m_sync || !m_sync->ready()) return;
+            const long long now = nowMs();
+            for (const auto& b : m_store->books())
+                if (m_pace[b.id].pacer.due(now, m_store->log(b.id).empty())) sendSyncReq(b.id);
         });
+        m_paceTimer->start(5000);
+    }
 }
 
 void KithImpl::ensureDelivery() { if (m_sync) m_sync->bootstrap(); }
@@ -409,7 +427,7 @@ void KithImpl::ensureDelivery() { if (m_sync) m_sync->bootstrap(); }
 // -- identity -------------------------------------------------------------------------
 // Keep in sync with metadata.json "version". The view compares this to the minimum
 // it needs and warns on a stale core.
-std::string KithImpl::coreVersion() const { return "0.2.4"; }
+std::string KithImpl::coreVersion() const { return "0.4.0"; }
 std::string KithImpl::getIdentity() const { return m_identity; }
 
 // -- books ------------------------------------------------------------------------------
@@ -623,6 +641,7 @@ bool KithImpl::handleShareLink(const std::string& link, const std::string& ident
     if (!bindId.empty()) { try { modules().loam_core.bindContainer(id, bindId); } catch (...) {} }
     invalidateAddr(id);   // binding (maybe) changed -> re-resolve
     sendSyncReq(id);   // just joined -> pull history
+    paceReset(id);
     return true;
 }
 // -- QR (vendored qrcodegen -> matrix; data: URIs are sandbox-blocked, mirrors scala) --
