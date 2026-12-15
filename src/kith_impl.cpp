@@ -261,7 +261,7 @@ kith::Event KithImpl::mkEvent(const std::string& type, const json& payload, cons
 // of our own write a no-op; a disk write that never reaches the network is still
 // durable). Mirrors scala_impl.cpp's publishAndApply -> CalendarSync::sendEvent.
 void KithImpl::publishAndApply(const std::string& bookId, const kith::Event& e) {
-    if (m_store->appendEvent(bookId, e)) m_pace[bookId].pacer.changed(nowMs());
+    if (m_store->appendEvent(bookId, e)) { Pace& p = m_pace[bookId]; p.nonEmpty = true; p.pacer.changed(nowMs()); }
     m_sync->sendEvent(bookId, kith::eventToJson(e).dump());
 }
 
@@ -274,7 +274,7 @@ void KithImpl::applyIncoming(const std::string& bookId, const std::string& event
     kith::Event e = kith::eventFromJson(j);
     if (e.id.empty()) return;
     if (e.type == kith::ET::SYNC_REQ) { onSyncReq(bookId, e.payload); return; }
-    if (m_store->appendEvent(bookId, e)) m_pace[bookId].pacer.changed(nowMs());   // idempotent (dedup by id)
+    if (m_store->appendEvent(bookId, e)) { Pace& p = m_pace[bookId]; p.nonEmpty = true; p.pacer.changed(nowMs()); }   // idempotent (dedup by id)
     bookChanged(bookId);               // best-effort nudge (kith_impl.h note on delivery)
 }
 
@@ -415,8 +415,11 @@ void KithImpl::onContextReady() {
         QObject::connect(m_paceTimer, &QTimer::timeout, m_paceTimer, [this]{
             if (!m_sync || !m_sync->ready()) return;
             const long long now = nowMs();
-            for (const auto& b : m_store->books())
-                if (m_pace[b.id].pacer.due(now, m_store->log(b.id).empty())) sendSyncReq(b.id);
+            for (const auto& b : m_store->books()) {
+                Pace& p = m_pace[b.id];
+                if (!p.nonEmpty) p.nonEmpty = !m_store->log(b.id).empty();
+                if (p.pacer.due(now, !p.nonEmpty)) sendSyncReq(b.id);
+            }
         });
         m_paceTimer->start(5000);
     }
@@ -427,7 +430,7 @@ void KithImpl::ensureDelivery() { if (m_sync) m_sync->bootstrap(); }
 // -- identity -------------------------------------------------------------------------
 // Keep in sync with metadata.json "version". The view compares this to the minimum
 // it needs and warns on a stale core.
-std::string KithImpl::coreVersion() const { return "0.4.0"; }
+std::string KithImpl::coreVersion() const { return "0.4.1"; }
 std::string KithImpl::getIdentity() const { return m_identity; }
 
 // -- books ------------------------------------------------------------------------------
@@ -474,7 +477,7 @@ std::string KithImpl::listBooks() {
 }
 bool KithImpl::deleteBook(const std::string& id) {
     m_sync->stopSync(id);
-    m_store->removeBook(id);
+    m_store->removeBook(id); m_pace.erase(id);
     invalidateAddr(id);
     return true;
 }
